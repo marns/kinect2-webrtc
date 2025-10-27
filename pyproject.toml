@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kinect2-webrtc"
+version = "0.1.0"
+description = "WebRTC video streamer with Kinect v2 (libfreenect2) source"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+  "aiortc>=1.5.0",
+  "aiohttp>=3.8.0",
+  "av>=10.0.0",
+  "numpy>=1.22",
+  "opencv-python>=4.7.0; platform_system != 'Linux'",
+  "opencv-python-headless>=4.7.0; platform_system == 'Linux'",
+]
+
+[project.optional-dependencies]
+dev = ["black", "ruff"]
+
+[project.urls]
+homepage = "https://example.local"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

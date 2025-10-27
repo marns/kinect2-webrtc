@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Optional
+from fractions import Fraction
+
+import numpy as np
+from av import VideoFrame
+from aiortc import MediaStreamTrack
+
+try:
+    import cv2  # type: ignore
+except Exception:  # pragma: no cover - optional dependency on some platforms
+    cv2 = None  # type: ignore
+
+
+class FrameSource:
+    """Abstract frame source for video.
+
+    Implementations should return RGB frames as numpy arrays (H, W, 3), dtype=uint8.
+    """
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def read(self) -> Optional[np.ndarray]:
+        raise NotImplementedError
+
+
+class OpenCVSource(FrameSource):
+    def __init__(self, device: int = 0, width: Optional[int] = None, height: Optional[int] = None, fps: Optional[int] = None):
+        if cv2 is None:
+            raise RuntimeError("OpenCV is not available. Install opencv-python.")
+        self.device_index = device
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.cap = None
+
+    async def start(self) -> None:
+        self.cap = cv2.VideoCapture(self.device_index)
+        if self.width:
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        if self.height:
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        if self.fps:
+            self.cap.set(cv2.CAP_PROP_FPS, self.fps)
+
+    async def stop(self) -> None:
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+
+    def read(self) -> Optional[np.ndarray]:
+        if self.cap is None:
+            return None
+        ok, frame = self.cap.read()
+        if not ok:
+            return None
+        # BGR -> RGB
+        frame = frame[:, :, ::-1]
+        return frame
+
+
+class LibFreenect2Source(FrameSource):
+    """libfreenect2-backed Kinect v2 frames via a tiny C shim loaded with ctypes.
+
+    Supports streams: color, depth (grayscale mapped to 8-bit). IR can be added similarly.
+    """
+
+    def __init__(
+        self,
+        stream: str = "color",
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        fps: Optional[int] = None,
+        lib_path: Optional[str] = None,
+        min_depth_m: float = 0.5,
+        max_depth_m: float = 4.5,
+    ):
+        import ctypes
+
+        self.stream = stream
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.min_depth_m = float(min_depth_m)
+        self.max_depth_m = float(max_depth_m)
+
+        if lib_path is None:
+            # Default to native/build output inside project
+            from pathlib import Path
+
+            root = Path(__file__).resolve().parent.parent
+            candidate = list((root / "native" / "build").glob("libkinect2shim*"))
+            if not candidate:
+                raise RuntimeError("kinect2shim library not found. Build native shim under kinect2-webrtc/native.")
+            lib_path = str(candidate[0])
+
+        self.ctypes = ctypes
+        self.lib = ctypes.CDLL(lib_path)
+
+        # typedefs
+        self.K2Handle = ctypes.c_void_p
+        self.c_uint8_p = ctypes.POINTER(ctypes.c_uint8)
+
+        # signatures
+        self.lib.k2_open.argtypes = [ctypes.c_int]
+        self.lib.k2_open.restype = self.K2Handle
+
+        self.lib.k2_close.argtypes = [self.K2Handle]
+        self.lib.k2_close.restype = None
+
+        self.lib.k2_get_color.argtypes = [self.K2Handle, ctypes.POINTER(self.c_uint8_p), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+        self.lib.k2_get_color.restype = ctypes.c_int
+
+        self.lib.k2_get_depth_u8.argtypes = [
+            self.K2Handle,
+            ctypes.POINTER(self.c_uint8_p),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_float,
+            ctypes.c_float,
+        ]
+        self.lib.k2_get_depth_u8.restype = ctypes.c_int
+
+        self.lib.k2_free.argtypes = [self.ctypes.c_void_p]
+        self.lib.k2_free.restype = None
+
+        self.handle = None
+
+    async def start(self) -> None:
+        # bitmask: 1=color, 2=depth
+        flags = 0
+        if self.stream == "color":
+            flags |= 1
+        elif self.stream == "depth":
+            flags |= 2
+        else:
+            raise ValueError("Unsupported stream for now: %s" % self.stream)
+        self.handle = self.lib.k2_open(flags)
+        if not self.handle:
+            raise RuntimeError("Failed to open Kinect v2 via libfreenect2.")
+
+    async def stop(self) -> None:
+        if self.handle:
+            self.lib.k2_close(self.handle)
+            self.handle = None
+
+    def _get_color(self) -> Optional[np.ndarray]:
+        if not self.handle:
+            return None
+        data_pp = self.c_uint8_p()
+        w = self.ctypes.c_int(0)
+        h = self.ctypes.c_int(0)
+        ok = self.lib.k2_get_color(self.handle, self.ctypes.byref(data_pp), self.ctypes.byref(w), self.ctypes.byref(h))
+        if not ok:
+            return None
+        width, height = int(w.value), int(h.value)
+        size = width * height * 3
+        # Copy into numpy and free C buffer
+        buf = self.ctypes.cast(data_pp, self.ctypes.POINTER(self.ctypes.c_uint8 * size)).contents
+        arr = np.frombuffer(buf, dtype=np.uint8).copy().reshape((height, width, 3))
+        self.lib.k2_free(data_pp)
+        return arr
+
+    def _get_depth_u8(self) -> Optional[np.ndarray]:
+        if not self.handle:
+            return None
+        data_pp = self.c_uint8_p()
+        w = self.ctypes.c_int(0)
+        h = self.ctypes.c_int(0)
+        ok = self.lib.k2_get_depth_u8(self.handle, self.ctypes.byref(data_pp), self.ctypes.byref(w), self.ctypes.byref(h), self.min_depth_m, self.max_depth_m)
+        if not ok:
+            return None
+        width, height = int(w.value), int(h.value)
+        size = width * height
+        buf = self.ctypes.cast(data_pp, self.ctypes.POINTER(self.ctypes.c_uint8 * size)).contents
+        gray = np.frombuffer(buf, dtype=np.uint8).copy().reshape((height, width))
+        self.lib.k2_free(data_pp)
+        # Convert to RGB for WebRTC pipeline by stacking
+        arr = np.stack([gray, gray, gray], axis=-1)
+        return arr
+
+    def read(self) -> Optional[np.ndarray]:
+        if self.stream == "color":
+            return self._get_color()
+        elif self.stream == "depth":
+            return self._get_depth_u8()
+        return None
+
+
+class SourceVideoTrack(MediaStreamTrack):
+    kind = "video"
+
+    def __init__(self, source: FrameSource, fps: int = 30):
+        super().__init__()
+        self.source = source
+        self._fps = fps
+        self._frame_interval = 1.0 / float(fps)
+        self._next_timestamp = time.time()
+        self._time_base = Fraction(1, int(fps) if fps else 30)
+        self._pts = 0
+
+    async def recv(self) -> VideoFrame:
+        # Throttle to target FPS
+        now = time.time()
+        delay = self._next_timestamp - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self._next_timestamp = time.time() + self._frame_interval
+
+        frame = None
+        # Try until we get a frame
+        for _ in range(3):
+            arr = self.source.read()
+            if arr is not None:
+                frame = VideoFrame.from_ndarray(arr, format="rgb24")
+                frame.pts = self._pts
+                frame.time_base = self._time_base
+                self._pts += 1
+                break
+            await asyncio.sleep(0)
+
+        if frame is None:
+            # Produce a blank frame rather than raising
+            arr = np.zeros((480, 640, 3), dtype=np.uint8)
+            frame = VideoFrame.from_ndarray(arr, format="rgb24")
+            frame.pts = self._pts
+            frame.time_base = self._time_base
+            self._pts += 1
+        return frame

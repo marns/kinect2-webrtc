@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kinect2 WebRTC Stream</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem; }
+    video { width: 100%; max-width: 960px; background: #000; }
+    button { padding: .6rem 1rem; font-size: 1rem; }
+  </style>
+  <script>
+    async function start() {
+      try {
+        const pc = new RTCPeerConnection();
+        const video = document.getElementById('video');
+        pc.ontrack = (event) => {
+          video.srcObject = event.streams[0];
+        };
+
+        // Create a recvonly video transceiver so the offer has a video m-line
+        const t = pc.addTransceiver('video', { direction: 'recvonly' });
+
+        // Prefer H.264 for Safari compatibility when available
+        if (t.setCodecPreferences && RTCRtpSender.getCapabilities) {
+          const caps = RTCRtpSender.getCapabilities('video');
+          if (caps && caps.codecs) {
+            const h264 = caps.codecs.filter(c => (c.mimeType || c.mimeType) === 'video/H264');
+            const rest = caps.codecs.filter(c => (c.mimeType || c.mimeType) !== 'video/H264');
+            if (h264.length) {
+              try { t.setCodecPreferences(h264.concat(rest)); } catch (e) { /* ignore */ }
+            }
+          }
+        }
+
+        // Create offer
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        // Send to server
+        const resp = await fetch('/offer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type })
+        });
+        if (!resp.ok) {
+          const text = await resp.text();
+          console.error('Offer failed', resp.status, text);
+          alert('Offer failed: ' + resp.status + '\n' + text);
+          return;
+        }
+        const answer = await resp.json();
+        await pc.setRemoteDescription(answer);
+      } catch (err) {
+        console.error(err);
+        alert('Error: ' + err);
+      }
+    }
+  </script>
+</head>
+<body>
+  <h1>Kinect2 WebRTC Stream</h1>
+  <p>Click start to receive the server video track.</p>
+  <p>
+    <button onclick="start()">Start</button>
+  </p>
+  <video id="video" autoplay playsinline controls></video>
+</body>
+<!-- Simple one-way WebRTC: server sends a video track; client displays it. -->
+</html>
