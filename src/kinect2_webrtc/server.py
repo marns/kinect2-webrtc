@@ -44,6 +44,12 @@ async def run_server(args) -> None:
     recorder = MediaBlackhole()
 
     track = create_source(args)
+    # Log the effective depth range when streaming depth to avoid unit confusion
+    try:
+        if isinstance(track.source, LibFreenect2Source) and args.stream == "depth":
+            print(f"Depth range: {track.source.min_depth_m:.3f}m .. {track.source.max_depth_m:.3f}m (near=white, far=black)")
+    except Exception:
+        pass
     await track.source.start()
 
     def _cors_headers(request: web.Request) -> dict[str, str]:
@@ -133,8 +139,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--height", type=int, default=None)
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--kinect-lib", type=str, default=None, help="Path to kinect2shim dynamic library")
-    p.add_argument("--min-depth", type=float, default=0.5, help="Min depth meters for grayscale mapping")
-    p.add_argument("--max-depth", type=float, default=4.5, help="Max depth meters for grayscale mapping")
+    # Defaults align with LibFreenect2Source (meters)
+    p.add_argument("--min-depth", type=float, default=0.25, help="Min depth in meters for grayscale mapping")
+    p.add_argument("--max-depth", type=float, default=2.0, help="Max depth in meters for grayscale mapping")
     return p
 
 

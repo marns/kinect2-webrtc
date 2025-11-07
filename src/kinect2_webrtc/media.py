@@ -75,7 +75,12 @@ class OpenCVSource(FrameSource):
 class LibFreenect2Source(FrameSource):
     """libfreenect2-backed Kinect v2 frames via a tiny C shim loaded with ctypes.
 
-    Supports streams: color, depth (grayscale mapped to 8-bit). IR can be added similarly.
+    - Streams: `color`, `depth` (IR not yet exposed here).
+    - Depth mapping: the native shim receives a depth frame from libfreenect2
+      as 32-bit floats in millimeters and maps a chosen meter range to 8-bit grayscale.
+      Near (min) maps to white (255), far (max) maps to black (0). Values outside
+      [min,max] and invalid samples map to 0 (black).
+    - Units: `min_depth_m` and `max_depth_m` are in meters.
     """
 
     def __init__(
@@ -85,8 +90,8 @@ class LibFreenect2Source(FrameSource):
         height: Optional[int] = None,
         fps: Optional[int] = None,
         lib_path: Optional[str] = None,
-        min_depth_m: float = 0.5,
-        max_depth_m: float = 4.5,
+        min_depth_m: float = 0.25,
+        max_depth_m: float = 1.0,
     ):
         import ctypes
 

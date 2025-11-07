@@ -1,0 +1,7 @@
+aiohttp>=3.8.0
+aiortc>=1.5.0
+av>=10.0.0
+# Use a conservative NumPy with widely compatible OpenCV wheels
+numpy==1.26.4
+# Pin OpenCV to a stable macOS wheel; adjust if needed
+opencv-python==4.9.0.80
