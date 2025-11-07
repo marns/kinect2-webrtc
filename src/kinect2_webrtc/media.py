@@ -11,8 +11,11 @@ from aiortc import MediaStreamTrack
 
 try:
     import cv2  # type: ignore
-except Exception:  # pragma: no cover - optional dependency on some platforms
+    _cv2_import_error: Optional[Exception] = None
+except Exception as e:  # pragma: no cover - optional dependency on some platforms
+    # Preserve the original import error for better diagnostics during runtime.
     cv2 = None  # type: ignore
+    _cv2_import_error = e
 
 
 class FrameSource:
@@ -34,7 +37,10 @@ class FrameSource:
 class OpenCVSource(FrameSource):
     def __init__(self, device: int = 0, width: Optional[int] = None, height: Optional[int] = None, fps: Optional[int] = None):
         if cv2 is None:
-            raise RuntimeError("OpenCV is not available. Install opencv-python.")
+            details = f" Import error: {_cv2_import_error!r}" if '_cv2_import_error' in globals() and _cv2_import_error else ""
+            raise RuntimeError(
+                "OpenCV is not available. Install opencv-python (or opencv-python-headless)." + details
+            )
         self.device_index = device
         self.width = width
         self.height = height
@@ -92,11 +98,13 @@ class LibFreenect2Source(FrameSource):
         self.max_depth_m = float(max_depth_m)
 
         if lib_path is None:
-            # Default to native/build output inside project
+            # Default to native/build output inside project (repository root)
             from pathlib import Path
 
-            root = Path(__file__).resolve().parent.parent
-            candidate = list((root / "native" / "build").glob("libkinect2shim*"))
+            # __file__ = <repo>/src/kinect2_webrtc/media.py
+            # repo_root = <repo>
+            repo_root = Path(__file__).resolve().parent.parent.parent
+            candidate = list((repo_root / "native" / "build").glob("libkinect2shim*"))
             if not candidate:
                 raise RuntimeError("kinect2shim library not found. Build native shim under kinect2-webrtc/native.")
             lib_path = str(candidate[0])
