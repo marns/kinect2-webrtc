@@ -13,9 +13,9 @@ Quick start
    - pip install -U pip
    - pip install -e ./kinect2-webrtc
 
-2) Run the server (webcam source by default)
+2) Run the server (kinect source by default)
 
-   - python -m kinect2_webrtc.server --host 0.0.0.0 --port 8080 --source opencv --device 0
+   - python -m kinect2_webrtc.server
 
 3) Open the client
 
