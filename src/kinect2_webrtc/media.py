@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Optional
 from fractions import Fraction
@@ -16,6 +17,9 @@ except Exception as e:  # pragma: no cover - optional dependency on some platfor
     # Preserve the original import error for better diagnostics during runtime.
     cv2 = None  # type: ignore
     _cv2_import_error = e
+
+
+logger = logging.getLogger(__name__)
 
 
 class FrameSource:
@@ -81,7 +85,13 @@ class LibFreenect2Source(FrameSource):
       Near (min) maps to white (255), far (max) maps to black (0). Values outside
       [min,max] and invalid samples map to 0 (black).
     - Units: `min_depth_m` and `max_depth_m` are in meters.
+    - Automatically attempts to recover from USB/power loss by resetting the
+      libfreenect2 device with exponential backoff when frames stop arriving.
     """
+
+    _INITIAL_RETRY_DELAY = 2.0
+    _MAX_RETRY_DELAY = 30.0
+    _FAILURE_THRESHOLD = 30  # ~1s at 30 FPS before forcing a reset
 
     def __init__(
         self,
@@ -95,7 +105,11 @@ class LibFreenect2Source(FrameSource):
     ):
         import ctypes
 
-        self.stream = stream
+        normalized_stream = stream.lower()
+        if normalized_stream not in ("color", "depth"):
+            raise ValueError(f"Unsupported stream: {stream}")
+
+        self.stream = normalized_stream
         self.width = width
         self.height = height
         self.fps = fps
@@ -145,24 +159,22 @@ class LibFreenect2Source(FrameSource):
         self.lib.k2_free.restype = None
 
         self.handle = None
+        self._flags = 1 if self.stream == "color" else 2
+        self._consecutive_failures = 0
+        self._retry_delay = self._INITIAL_RETRY_DELAY
+        self._next_retry_ts = 0.0
+        self._stopped = True
 
     async def start(self) -> None:
-        # bitmask: 1=color, 2=depth
-        flags = 0
-        if self.stream == "color":
-            flags |= 1
-        elif self.stream == "depth":
-            flags |= 2
-        else:
-            raise ValueError("Unsupported stream for now: %s" % self.stream)
-        self.handle = self.lib.k2_open(flags)
-        if not self.handle:
+        self._stopped = False
+        if not self._attempt_open(initial=True):
             raise RuntimeError("Failed to open Kinect v2 via libfreenect2.")
 
     async def stop(self) -> None:
-        if self.handle:
-            self.lib.k2_close(self.handle)
-            self.handle = None
+        self._stopped = True
+        self._next_retry_ts = 0.0
+        self._retry_delay = self._INITIAL_RETRY_DELAY
+        self._close_handle()
 
     def _get_color(self) -> Optional[np.ndarray]:
         if not self.handle:
@@ -200,11 +212,79 @@ class LibFreenect2Source(FrameSource):
         return arr
 
     def read(self) -> Optional[np.ndarray]:
-        if self.stream == "color":
-            return self._get_color()
-        elif self.stream == "depth":
-            return self._get_depth_u8()
-        return None
+        if not self._ensure_handle():
+            return None
+
+        frame = self._get_color() if self.stream == "color" else self._get_depth_u8()
+        if frame is None:
+            self._record_failure(f"{self.stream} frame unavailable")
+        else:
+            self._record_success()
+        return frame
+
+    def _attempt_open(self, *, initial: bool = False) -> bool:
+        handle = self.lib.k2_open(self._flags)
+        if handle:
+            self.handle = handle
+            self._consecutive_failures = 0
+            self._retry_delay = self._INITIAL_RETRY_DELAY
+            self._next_retry_ts = 0.0
+            if not initial:
+                logger.info("Reopened Kinect v2 stream (%s)", self.stream)
+            return True
+        return False
+
+    def _close_handle(self) -> None:
+        if not self.handle:
+            return
+        try:
+            self.lib.k2_close(self.handle)
+        except Exception as exc:  # pragma: no cover - cleanup best effort
+            logger.debug("Error while closing Kinect handle: %s", exc)
+        finally:
+            self.handle = None
+
+    def _ensure_handle(self) -> bool:
+        if self.handle:
+            return True
+        if self._stopped:
+            return False
+
+        now = time.monotonic()
+        if now < self._next_retry_ts:
+            return False
+        if self._attempt_open():
+            return True
+
+        delay = self._schedule_next_retry(now)
+        logger.warning("Failed to reopen Kinect v2 (%s); retrying in %.1fs", self.stream, delay)
+        return False
+
+    def _schedule_next_retry(self, now: float) -> float:
+        delay = self._retry_delay
+        self._next_retry_ts = now + delay
+        self._retry_delay = min(self._retry_delay * 2.0, self._MAX_RETRY_DELAY)
+        return delay
+
+    def _record_failure(self, reason: str) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures < self._FAILURE_THRESHOLD:
+            return
+        self._consecutive_failures = 0
+        self._reset_connection(reason)
+
+    def _record_success(self) -> None:
+        if self._consecutive_failures:
+            self._consecutive_failures = 0
+        self._retry_delay = self._INITIAL_RETRY_DELAY
+        self._next_retry_ts = 0.0
+
+    def _reset_connection(self, reason: str) -> None:
+        if self._stopped:
+            return
+        self._close_handle()
+        delay = self._schedule_next_retry(time.monotonic())
+        logger.warning("Kinect connection reset (%s): %s. Next retry in %.1fs", self.stream, reason, delay)
 
 
 class SourceVideoTrack(MediaStreamTrack):

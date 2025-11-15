@@ -11,7 +11,7 @@ Quick start
    - python -m venv .venv
    - source .venv/bin/activate
    - pip install -U pip
-   - pip install -e ./kinect2-webrtc
+   - pip install -e .
 
 2) Run the server (kinect source by default)
 
