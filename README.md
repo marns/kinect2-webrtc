@@ -114,7 +114,30 @@ Selecting streams
 
 - --source: one of [opencv, kinect].
 - --stream: one of [color, depth, ir]. IR is TBD.
-- For kinect depth grayscale mapping, use --min-depth and --max-depth (meters).
+- For Kinect depth grayscale mapping, use --min-depth and --max-depth (meters).
+- For OpenCV depth, choose `--stream depth` and configure the MiDaS helper via
+  `--opencv-depth-*` flags (see below).
+
+OpenCV depth estimation (MiDaS Small)
+
+`--source opencv --stream depth` runs a monocular depth model (MiDaS_small)
+on each RGB frame and maps the result to the same white-near/black-far grayscale
+format the Kinect path uses. This path requires PyTorch (install the wheel that
+matches your platform, e.g. `pip install torch torchvision torchaudio`).
+
+- `--opencv-depth-model`: currently only `midas_small` is supported.
+- `--opencv-depth-device`: `auto` (default) picks CUDA when available, otherwise CPU.
+  Override with e.g. `cuda:0` or `cpu` to pin the device.
+- `--opencv-depth-downscale`: downscales incoming RGB frames before inference
+  (0 < factor <= 1). Smaller values trade spatial detail for speed. Example:
+  `--opencv-depth-downscale 0.5` roughly quadruples throughput on CPU.
+- `--opencv-depth-upscale-output` / `--no-opencv-depth-upscale-output`: control
+  whether the depth result is resized back to the camera resolution. Disabling
+  upscaling avoids one `cv2.resize` and streams the smaller inference size
+  directly, which can reduce end-to-end latency.
+
+MiDaS emits relative depth, so `--min-depth/--max-depth` are ignored for the
+OpenCV path; the output is normalized per-frame to maximize contrast.
 
 Kinect integration plan
 

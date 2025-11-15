@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Optional
 from fractions import Fraction
@@ -39,17 +40,41 @@ class FrameSource:
 
 
 class OpenCVSource(FrameSource):
-    def __init__(self, device: int = 0, width: Optional[int] = None, height: Optional[int] = None, fps: Optional[int] = None):
+    def __init__(
+        self,
+        device: int = 0,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        fps: Optional[int] = None,
+        stream: str = "color",
+        depth_model: str = "midas_small",
+        depth_device: str = "auto",
+        depth_downscale: float = 1.0,
+        depth_upscale_output: bool = True,
+    ):
         if cv2 is None:
             details = f" Import error: {_cv2_import_error!r}" if '_cv2_import_error' in globals() and _cv2_import_error else ""
             raise RuntimeError(
                 "OpenCV is not available. Install opencv-python (or opencv-python-headless)." + details
             )
+        normalized_stream = stream.lower()
+        if normalized_stream not in ("color", "depth"):
+            raise ValueError(f"Unsupported OpenCV stream: {stream}")
         self.device_index = device
         self.width = width
         self.height = height
         self.fps = fps
+        self.stream = normalized_stream
+        self.depth_model = depth_model
+        self.depth_device = depth_device
+        self.depth_downscale = float(depth_downscale or 1.0)
+        if self.depth_downscale <= 0:
+            raise ValueError("depth_downscale must be greater than 0")
+        if self.depth_downscale > 1.0:
+            self.depth_downscale = 1.0
+        self.depth_upscale_output = bool(depth_upscale_output)
         self.cap = None
+        self._depth_estimator = None
 
     async def start(self) -> None:
         self.cap = cv2.VideoCapture(self.device_index)
@@ -59,6 +84,8 @@ class OpenCVSource(FrameSource):
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         if self.fps:
             self.cap.set(cv2.CAP_PROP_FPS, self.fps)
+        if self.stream == "depth":
+            self._ensure_depth_estimator()
 
     async def stop(self) -> None:
         if self.cap is not None:
@@ -73,7 +100,100 @@ class OpenCVSource(FrameSource):
             return None
         # BGR -> RGB
         frame = frame[:, :, ::-1]
-        return frame
+        if self.stream == "color":
+            return frame
+        return self._read_depth_frame(frame)
+
+    def _read_depth_frame(self, rgb_frame: np.ndarray) -> Optional[np.ndarray]:
+        estimator = self._ensure_depth_estimator()
+        if estimator is None:
+            return None
+        input_frame = rgb_frame
+        if self.depth_downscale < 0.999:
+            h, w, _ = rgb_frame.shape
+            scaled_w = max(1, int(w * self.depth_downscale))
+            scaled_h = max(1, int(h * self.depth_downscale))
+            input_frame = cv2.resize(rgb_frame, (scaled_w, scaled_h), interpolation=cv2.INTER_AREA)
+
+        depth_map = estimator.estimate(input_frame)
+        if depth_map is None:
+            return None
+        if self.depth_upscale_output and input_frame is not rgb_frame:
+            depth_map = cv2.resize(depth_map, (rgb_frame.shape[1], rgb_frame.shape[0]), interpolation=cv2.INTER_CUBIC)
+
+        depth_min = float(depth_map.min())
+        depth_max = float(depth_map.max())
+        denom = depth_max - depth_min
+        if not np.isfinite(denom) or denom < 1e-6:
+            normalized = np.zeros_like(depth_map, dtype=np.float32)
+        else:
+            normalized = (depth_map - depth_min) / denom
+        # Invert so nearer (larger MiDaS values) appear white similar to Kinect depth mapping
+        gray = np.clip(1.0 - normalized, 0.0, 1.0)
+        gray_u8 = (gray * 255.0).astype(np.uint8)
+        arr = np.stack([gray_u8, gray_u8, gray_u8], axis=-1)
+        return arr
+
+    def _ensure_depth_estimator(self):
+        if self._depth_estimator is not None:
+            return self._depth_estimator
+        model_key = (self.depth_model or "").lower()
+        if model_key != "midas_small":
+            raise ValueError(f"Unsupported OpenCV depth model: {self.depth_model}")
+        self._depth_estimator = MiDaSSmallEstimator(device=self.depth_device)
+        return self._depth_estimator
+
+
+class MiDaSSmallEstimator:
+    """Thin wrapper around the MiDaS small model loaded via torch.hub."""
+
+    _HUB_REPO = "intel-isl/MiDaS"
+    _MODEL_NAME = "MiDaS_small"
+
+    def __init__(self, device: str = "auto"):
+        try:
+            import torch
+        except ImportError as exc:  # pragma: no cover - optional dependency
+            raise RuntimeError(
+                "PyTorch is required for OpenCV depth mode (install torch>=2.0)."
+            ) from exc
+
+        self._torch = torch
+        self.device = self._resolve_device(device)
+        logger.info("Loading MiDaS small depth model (%s)", self.device)
+        self.model = torch.hub.load(self._HUB_REPO, self._MODEL_NAME, trust_repo=True)
+        transforms = torch.hub.load(self._HUB_REPO, "transforms", trust_repo=True)
+        self.transform = transforms.small_transform
+        self.model.to(self.device)
+        self.model.eval()
+        self._lock = threading.Lock()
+
+    def _resolve_device(self, device: str):
+        requested = (device or "auto").lower()
+        torch = self._torch
+        if requested == "auto":
+            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dev = torch.device(requested)
+        if dev.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA device requested but no GPU is available.")
+        return dev
+
+    def estimate(self, frame: np.ndarray) -> Optional[np.ndarray]:
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            raise ValueError("Depth estimator expects HxWx3 RGB input")
+        torch = self._torch
+        input_batch = self.transform(frame).to(self.device)
+        with self._lock:
+            with torch.no_grad():
+                prediction = self.model(input_batch)
+                prediction = torch.nn.functional.interpolate(
+                    prediction.unsqueeze(1),
+                    size=frame.shape[:2],
+                    mode="bicubic",
+                    align_corners=False,
+                ).squeeze(0).squeeze(0)
+        depth_map = prediction.cpu().numpy().astype(np.float32, copy=False)
+        return depth_map
 
 
 class LibFreenect2Source(FrameSource):

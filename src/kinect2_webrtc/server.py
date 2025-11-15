@@ -19,7 +19,17 @@ ROOT = Path(__file__).resolve().parent
 
 def create_source(args) -> SourceVideoTrack:
     if args.source == "opencv":
-        source = OpenCVSource(device=args.device, width=args.width, height=args.height, fps=args.fps)
+        source = OpenCVSource(
+            device=args.device,
+            width=args.width,
+            height=args.height,
+            fps=args.fps,
+            stream=args.stream,
+            depth_model=args.opencv_depth_model,
+            depth_device=args.opencv_depth_device,
+            depth_downscale=args.opencv_depth_downscale,
+            depth_upscale_output=args.opencv_depth_upscale_output,
+        )
     elif args.source == "kinect":
         source = LibFreenect2Source(
             stream=args.stream,
@@ -138,6 +148,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--width", type=int, default=None)
     p.add_argument("--height", type=int, default=None)
     p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--opencv-depth-model", choices=["midas_small"], default="midas_small", help="Depth estimator when using --source opencv --stream depth")
+    p.add_argument("--opencv-depth-device", default="auto", help="PyTorch device for OpenCV depth model (cpu, cuda, auto)")
+    p.add_argument("--opencv-depth-downscale", type=float, default=1.0, help="Downscale factor (0<value<=1) before depth inference")
+    p.add_argument(
+        "--opencv-depth-upscale-output",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Upscale depth frames back to camera resolution after inference",
+    )
     p.add_argument("--kinect-lib", type=str, default=None, help="Path to kinect2shim dynamic library")
     # Defaults align with LibFreenect2Source (meters)
     p.add_argument("--min-depth", type=float, default=0.25, help="Min depth in meters for grayscale mapping")
